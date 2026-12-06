@@ -1,14 +1,25 @@
 name: Keep Supabase Alive
 
-# Historia: el ping anonimo de lectura corria verde cada 3 dias y Supabase
-# pauso el proyecto igual (12/07/2026): las lecturas anonimas no cuentan como
-# actividad. Este job genera actividad real: inicia sesion con un usuario
-# (escribe en las tablas de auth), consulta varias tablas autenticado y cierra
-# la sesion. Si algo falla, abre un issue para que no muera en silencio.
+# Historia:
+#   - El ping anonimo de lectura corria verde y Supabase pauso el proyecto igual
+#     (29/05, 05/06, 13/07/2026): las lecturas anonimas no alcanzan.
+#   - Despues se paso a login con un usuario dedicado, pero los secrets
+#     KEEPALIVE_EMAIL / KEEPALIVE_PASSWORD nunca se cargaron: fallo todos los
+#     dias desde julio y el proyecto se volvio a pausar en 11/2026.
+#   - Ademas, GitHub DESACTIVA los cron de un repo publico tras 60 dias sin
+#     commits ("disabled_inactivity"): el ultimo commit fue el 08/09 y el job
+#     dejo de correr el 08/11. Sin ningun keep-alive, el proyecto se pauso
+#     otra vez el ~05/12/2026 (la app se usa cada pocos dias, con huecos de
+#     7+ dias, y eso no alcanza).
 #
-# Secrets requeridos:
-#   KEEPALIVE_EMAIL / KEEPALIVE_PASSWORD  -> usuario dedicado al keep-alive
-# Opcionales (tienen fallback a los valores publicos del proyecto):
+# Ahora: llama a la funcion keepalive_ping() (migracion
+# 202611150001_keepalive_heartbeat.sql), que hace una ESCRITURA real en una
+# tabla aislada de una sola fila. No necesita usuario ni contraseña y no toca
+# datos de ningun usuario de la app. Corre 2 veces por dia: Supabase pide
+# "a few user requests to the database each day" y el uso real de la app suma.
+# Cada corrida tarda ~10s (GitHub cobra 1 min): ~60 min/mes.
+#
+# Secrets opcionales (tienen fallback a los valores publicos del proyecto):
 #   EXPO_PUBLIC_SUPABASE_URL / EXPO_PUBLIC_SUPABASE_ANON_KEY
 #
 # Ojo: si Supabase ya pauso el proyecto, ningun request lo despierta; en el
@@ -18,79 +29,67 @@ name: Keep Supabase Alive
 on:
   workflow_dispatch: {}
   schedule:
-    - cron: "0 11 * * *" # todos los dias a las 11:00 UTC (08:00 AR)
+    - cron: "0 11,23 * * *" # 08:00 y 20:00 AR
 
 permissions:
   contents: read
   issues: write
+  actions: write # para re-habilitarse y que GitHub no lo apague a los 60 dias
 
 jobs:
-  activity:
+  heartbeat:
     runs-on: ubuntu-latest
     steps:
-      - name: Actividad real en Supabase
+      - name: Escritura en keepalive_heartbeat
         env:
           SUPABASE_URL: ${{ secrets.EXPO_PUBLIC_SUPABASE_URL }}
           SUPABASE_ANON_KEY: ${{ secrets.EXPO_PUBLIC_SUPABASE_ANON_KEY }}
-          KEEPALIVE_EMAIL: ${{ secrets.KEEPALIVE_EMAIL }}
-          KEEPALIVE_PASSWORD: ${{ secrets.KEEPALIVE_PASSWORD }}
         run: |
           set -uo pipefail
 
           # La URL y la anon/publishable key son publicas por diseño (viajan
           # dentro del APK), asi que ante un secret faltante o vencido caemos a
-          # los valores del proyecto: un secret podrido no puede volver a matar
-          # el keep-alive sin que nos enteremos.
+          # los valores del proyecto.
           SUPABASE_URL="${SUPABASE_URL:-https://xvyejyjtyzysxocosfhv.supabase.co}"
           SUPABASE_ANON_KEY="${SUPABASE_ANON_KEY:-sb_publishable_a6--7mWpxfLIATjnM1W_aA_41OFMlw3}"
 
-          echo "1/3 Lectura anonima (¿el proyecto responde?)"
-          rest_status=$(curl -sS -o /tmp/rest.txt -w "%{http_code}" \
-            "${SUPABASE_URL}/rest/v1/items?select=id&limit=1" \
+          status=$(curl -sS --max-time 30 -o /tmp/ping.txt -w "%{http_code}" -X POST \
+            "${SUPABASE_URL}/rest/v1/rpc/keepalive_ping" \
             -H "apikey: ${SUPABASE_ANON_KEY}" \
-            -H "Authorization: Bearer ${SUPABASE_ANON_KEY}")
-          echo "REST anonimo: ${rest_status}"
-          if [ "${rest_status}" -ge 400 ]; then
-            cat /tmp/rest.txt
-            echo "::error::El proyecto no responde. Si esta pausado, restaurarlo desde el dashboard de Supabase."
+            -H "Authorization: Bearer ${SUPABASE_ANON_KEY}" \
+            -H "Content-Type: application/json" \
+            --data '{}')
+          curl_exit=$?
+
+          if [ "${curl_exit}" -ne 0 ]; then
+            echo "::error::No se pudo conectar con Supabase (curl ${curl_exit}). Si el host no resuelve, el proyecto esta pausado: restaurarlo desde el dashboard."
             exit 1
           fi
 
-          if [ -z "${KEEPALIVE_EMAIL}" ] || [ -z "${KEEPALIVE_PASSWORD}" ]; then
-            echo "::error::Faltan los secrets KEEPALIVE_EMAIL / KEEPALIVE_PASSWORD. Sin login no hay actividad real y Supabase pausa el proyecto aunque el ping salga verde."
+          echo "keepalive_ping: ${status} -> $(cat /tmp/ping.txt)"
+
+          if [ "${status}" = "404" ]; then
+            echo "::error::No existe la funcion keepalive_ping(). Falta correr supabase/migrations/202611150001_keepalive_heartbeat.sql."
+            exit 1
+          fi
+          if [ "${status}" -ge 400 ]; then
+            echo "::error::keepalive_ping() respondio ${status}."
             exit 1
           fi
 
-          echo "2/3 Login (escribe la sesion en la base: actividad real)"
-          login_response=$(curl -sS -w "\n%{http_code}" -X POST "${SUPABASE_URL}/auth/v1/token?grant_type=password" \
-            -H "apikey: ${SUPABASE_ANON_KEY}" -H "Content-Type: application/json" \
-            --data "{\"email\":\"${KEEPALIVE_EMAIL}\",\"password\":\"${KEEPALIVE_PASSWORD}\"}")
-          login_status=$(echo "${login_response}" | tail -1)
-          echo "Auth: ${login_status}"
-          if [ "${login_status}" -ge 400 ]; then
-            echo "::error::Login fallo (${login_status}): revisar KEEPALIVE_EMAIL / KEEPALIVE_PASSWORD."
-            exit 1
-          fi
-          access_token=$(echo "${login_response}" | head -n -1 | node -e "let d='';process.stdin.on('data',c=>d+=c).on('end',()=>console.log(JSON.parse(d).access_token))")
+          echo "Listo: escritura registrada."
 
-          echo "3/3 Consultas autenticadas y cierre de sesion"
-          for table in items quotes appointments; do
-            table_status=$(curl -sS -o /dev/null -w "%{http_code}" \
-              "${SUPABASE_URL}/rest/v1/${table}?select=id&limit=1" \
-              -H "apikey: ${SUPABASE_ANON_KEY}" -H "Authorization: Bearer ${access_token}")
-            echo "select ${table}: ${table_status}"
-            if [ "${table_status}" -ge 400 ]; then
-              echo "::error::La consulta autenticada a ${table} fallo."
-              exit 1
-            fi
-          done
-
-          # El logout borra la sesion recien creada: otra escritura, y evita
-          # acumular sesiones huerfanas del bot.
-          curl -sS -o /dev/null -w "logout: %{http_code}\n" -X POST "${SUPABASE_URL}/auth/v1/logout" \
-            -H "apikey: ${SUPABASE_ANON_KEY}" -H "Authorization: Bearer ${access_token}"
-
-          echo "Listo: actividad autenticada registrada."
+      # GitHub apaga los cron de repos publicos tras 60 dias sin actividad.
+      # Volver a habilitar el workflow por API reinicia ese contador, sin
+      # commits de relleno. Corre siempre, aunque el ping haya fallado.
+      - name: Evitar que GitHub desactive este cron
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api -X PUT "repos/${GITHUB_REPOSITORY}/actions/workflows/keep-alive.yml/enable" \
+            && echo "Workflow re-habilitado: contador de inactividad reiniciado." \
+            || echo "::warning::No se pudo re-habilitar el workflow; revisar antes de 60 dias sin commits."
 
       - name: Abrir issue si fallo
         if: failure()
@@ -101,7 +100,7 @@ jobs:
           if [ "${existing}" = "0" ]; then
             gh issue create --repo "${GITHUB_REPOSITORY}" \
               --title "Keep Supabase Alive esta fallando" \
-              --body "El job de actividad en Supabase fallo. Causas probables: proyecto pausado (restaurar desde el dashboard) o secrets vencidos (KEEPALIVE_EMAIL / KEEPALIVE_PASSWORD / EXPO_PUBLIC_SUPABASE_*). Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+              --body "El job de actividad en Supabase fallo. Causas probables: proyecto pausado (restaurar desde el dashboard) o falta la migracion 202611150001_keepalive_heartbeat.sql. Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           else
             echo "Ya hay un issue abierto; no duplico."
           fi

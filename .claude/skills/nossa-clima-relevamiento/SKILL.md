@@ -271,8 +271,10 @@ concreto lo aguanta, no por defecto.
 Sube el SQL y el reporte como artifacts y abre un issue con el resumen.
 **No escribe en la base.**
 
-Reusa el patrón y los secrets de `keep-alive.yml`, que ya existía. No agregues
-un scheduler paralelo.
+Usa el mismo esquema de GitHub Actions que `keep-alive.yml`. Ojo: desde 11/2026
+`keep-alive.yml` ya no hace login (llama a `keepalive_ping()`), así que los
+secrets `KEEPALIVE_EMAIL` / `KEEPALIVE_PASSWORD` solo los usa este workflow como
+fallback de `SURVEY_SUPABASE_*`. No agregues un scheduler paralelo.
 
 ---
 
